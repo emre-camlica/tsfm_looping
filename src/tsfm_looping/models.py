@@ -53,10 +53,31 @@ def download(name: str, retries: int = 8) -> str:
     raise RuntimeError("unreachable")
 
 
+def resolve_device(device: str = "auto") -> str:
+    """'auto' picks CUDA, then Intel XPU, then CPU."""
+    if device != "auto":
+        return device
+    if torch.cuda.is_available():
+        return "cuda"
+    if hasattr(torch, "xpu") and torch.xpu.is_available():
+        return "xpu"
+    return "cpu"
+
+
+def sync(device: str) -> None:
+    """Wait for queued GPU work (for timing)."""
+    if device.startswith("cuda"):
+        torch.cuda.synchronize()
+    elif device.startswith("xpu"):
+        torch.xpu.synchronize()
+
+
 def load_pipeline(name: str, device: str = "cpu", dtype: torch.dtype = torch.float32):
     from chronos import BaseChronosPipeline
 
-    pipe = BaseChronosPipeline.from_pretrained(download(name), device_map=device, dtype=dtype)
+    # load on CPU and move, so every backend (CPU, CUDA, XPU) takes the same path
+    pipe = BaseChronosPipeline.from_pretrained(download(name), device_map="cpu", dtype=dtype)
+    pipe.model.to(resolve_device(device))
     pipe.model.eval()
     return pipe
 

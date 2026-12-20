@@ -3,6 +3,7 @@ __pycache__/
 *.py[cod]
 *.egg-info/
 .venv/
+.venv-xpu/
 .ipynb_checkpoints/
 
 # Paper PDFs are kept locally only (see papers/README.md for links)
@@ -11,6 +12,7 @@ papers/*.pdf
 # Model / dataset caches and large artifacts
 .hf_cache/
 data_cache/
+checkpoints/
 *.safetensors
 *.bin
 *.pt

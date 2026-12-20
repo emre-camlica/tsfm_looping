@@ -62,10 +62,11 @@ def score(task: EvalTask, q: np.ndarray) -> dict[str, float]:
     return {"MASE": float(MASE().compute(**kwargs)[0]), "WQL": float(WQL().compute(**kwargs)[0])}
 
 
-def evaluate_plan(pipe, tasks: list[EvalTask], plan: Plan = None, batch_size: int = 64) -> pd.DataFrame:
+def evaluate_plan(pipe, tasks: list[EvalTask], plan: Plan = None, batch_size: int = 64,
+                  injection=None) -> pd.DataFrame:
     n_layers = get_stack(pipe).num_layers
     rows = []
-    with looped(pipe, plan):
+    with looped(pipe, plan, injection=injection if plan is not None else None):
         for task in tasks:
             t0 = time.perf_counter()
             q = forecast(pipe, task, batch_size)

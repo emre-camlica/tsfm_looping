@@ -13,6 +13,10 @@ Two kinds of plans are supported:
 
 Both are applied with the ``looped(pipe, plan)`` context manager, which swaps the encoder's
 ``ModuleList`` for one that shares the same weights and restores it on exit.
+
+For trained looping, a naive block-mode loop can also take an ``Injection`` module that writes the
+window's input back into every later iteration (Huginn-style input injection, "Towards Looped
+Models Done Right, Part I").
 """
 
 from __future__ import annotations
@@ -139,14 +143,38 @@ def _rel_residual(x: torch.Tensor, gx: torch.Tensor) -> float:
     return float(torch.median(num / den))
 
 
+class Injection(nn.Module):
+    """Input write for iterations 2..K of a naive loop: z <- z + delta * W_in(e).
+
+    ``e`` is the window's input (the output of the blocks before it, i.e. the "prelude").
+    This is the Huginn-style write ``alpha * z + delta * W_in e`` from "Towards Looped Models
+    Done Right, Part I" with alpha fixed to 1, so the pretrained residual stream keeps its scale.
+    ``delta`` starts at zero and ``W_in`` at the identity: an untrained Injection is exact naive
+    looping, and K = 1 is always the unlooped model because the first iteration gets no write.
+    """
+
+    def __init__(self, d_model: int):
+        super().__init__()
+        self.w_in = nn.Linear(d_model, d_model, bias=False)
+        nn.init.eye_(self.w_in.weight)
+        self.delta = nn.Parameter(torch.zeros(d_model))
+
+    def forward(self, z: torch.Tensor, e: torch.Tensor) -> torch.Tensor:
+        return z + self.delta * self.w_in(e)
+
+
 class LoopedWindow(nn.Module):
     """Stands in for blocks[start..end] inside the stack; calls them with the stack's arguments."""
 
-    def __init__(self, blocks: list[nn.Module], spec: LoopSpec, record: bool = False):
+    def __init__(self, blocks: list[nn.Module], spec: LoopSpec, record: bool = False,
+                 injection: Injection | None = None):
         super().__init__()
+        if injection is not None:
+            assert spec.strategy == "naive" and spec.mode == "block", "injection needs a naive block loop"
         self.blocks = nn.ModuleList(blocks)
         self.spec = spec
         self.record = record
+        self.injection = injection
         self.traces: list[list[float]] = []  # one list of per-evaluation residuals per forward
 
     def forward(self, hidden_states, *args, **kwargs):
@@ -164,18 +192,25 @@ class LoopedWindow(nn.Module):
                 trace.append(_rel_residual(x, y))
             return y
 
-        y = integrate(g, hidden_states, self.spec)
+        if self.injection is None:
+            y = integrate(g, hidden_states, self.spec)
+        else:
+            y = g(hidden_states)
+            for _ in range(self.spec.k - 1):
+                y = g(self.injection(y, hidden_states))
         if self.record:
             self.traces.append(trace)
         return _with_hidden(last["out"], y)
 
 
-def build_blocks(stack: StackInfo, plan: Plan, record: bool = False) -> nn.ModuleList:
+def build_blocks(stack: StackInfo, plan: Plan, record: bool = False,
+                 injection: Injection | None = None) -> nn.ModuleList:
     blocks = list(stack.blocks)
     n = len(blocks)
     if plan is None:
         return nn.ModuleList(blocks)
     if isinstance(plan, Path):
+        assert injection is None, "injection needs a LoopSpec"
         order = plan.order
         assert all(0 <= i < n for i in order)
         if stack.max_end < n - 1:  # e.g. Chronos-3: the last block must stay last and appear once
@@ -189,18 +224,23 @@ def build_blocks(stack: StackInfo, plan: Plan, record: bool = False) -> nn.Modul
     )
     pre, window, post = blocks[: spec.start], blocks[spec.start : spec.end + 1], blocks[spec.end + 1 :]
     if spec.mode == "block":
-        mid = [LoopedWindow(window, spec, record)]
+        mid = [LoopedWindow(window, spec, record, injection)]
     else:
+        assert injection is None, "injection needs block mode"
         mid = [LoopedWindow([b], spec, record) for b in window]
     return nn.ModuleList(pre + mid + post)
 
 
 @contextmanager
-def looped(pipe, plan: Plan, record: bool = False):
-    """Temporarily run ``pipe`` with the given loop plan. Yields the list of LoopedWindow modules."""
+def looped(pipe, plan: Plan, record: bool = False, injection: Injection | None = None):
+    """Temporarily run ``pipe`` with the given loop plan. Yields the list of LoopedWindow modules.
+
+    ``injection`` (naive block loops only) is a persistent module owned by the caller, so its
+    parameters can be trained and saved across calls.
+    """
     stack = get_stack(pipe)
     original = stack.blocks
-    new = build_blocks(stack, plan, record)
+    new = build_blocks(stack, plan, record, injection)
     setattr(stack.owner, stack.attr, new)
     try:
         yield [m for m in new if isinstance(m, LoopedWindow)]
