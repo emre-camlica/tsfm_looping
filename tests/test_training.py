@@ -82,3 +82,25 @@ def test_training_corpus_batches(pipe):
     batch = next(iter(ds))
     assert batch["context"].shape[0] == 4 and batch["context"].shape[1] <= 512
     assert batch["future_target"].shape == (4, 64)
+
+
+def test_deep_supervision_on_synthetic_data(tmp_path, monkeypatch):
+    """Two steps with a loss after every pass: every pass is logged, and the weights change."""
+    import pandas as pd
+
+    from tsfm_looping import train as T
+
+    monkeypatch.setattr(T, "CHECKPOINT_DIR", tmp_path / "ckpt")
+    monkeypatch.setattr(T, "RESULTS_DIR", tmp_path / "results")
+    cfg = T.TrainConfig(run="deep_test", loop_start=2, loop_end=3, k_max=3, deep_supervision=True,
+                        data="synthetic", n_synthetic=40, steps=2, batch_size=4, context_length=128,
+                        prediction_length=16, warmup=1, lr=1e-3, device="cpu", log_every=1)
+    path = T.train(cfg)
+    log = pd.read_csv(tmp_path / "results" / "chronos-2-small" / "finetune" / "deep_test" / "train_log.csv")
+    assert {"loss_pass1", "loss_pass2", "loss_pass3"} <= set(log.columns)
+    assert np.isfinite(log[["loss", "loss_pass1", "loss_pass2", "loss_pass3"]].to_numpy()).all()
+    expected = (1 * log.loss_pass1 + 2 * log.loss_pass2 + 3 * log.loss_pass3) / 6
+    np.testing.assert_allclose(log.loss, expected, rtol=1e-6)
+    trained = torch.load(path, weights_only=True)["model"]
+    original = load_pipeline("chronos-2-small").model.state_dict()
+    assert any(not torch.equal(trained[k], original[k]) for k in original)

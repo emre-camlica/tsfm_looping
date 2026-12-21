@@ -7,6 +7,13 @@ evaluation on that benchmark stays zero-shot. Batches come from Chronos-2's own 
 
 A looped run draws the loop count K uniformly from {1, ..., k_max} at every step, so one set of
 weights is trained to work at every depth and can be evaluated at K beyond k_max.
+
+With ``deep_supervision`` every step instead runs the model with 1, 2, ..., k_max passes and adds the
+losses with weights proportional to the pass number, so the output after every pass is trained and
+later passes count more: the model is rewarded for improving its forecast with each pass.
+
+``data="synthetic"`` replaces the corpus by the synthetic training series of
+``synthetic.make_training_series`` (1-4 sine waves, nonlinear autoregression of strength 0-2).
 """
 
 from __future__ import annotations
@@ -20,6 +27,7 @@ import numpy as np
 import pandas as pd
 import torch
 
+from . import synthetic
 from .looping import Injection, LoopSpec, looped
 from .models import load_pipeline, resolve_device, sync
 
@@ -84,6 +92,9 @@ class TrainConfig:
     grad_clip: float = 1.0
     n_tsmixup: int = 45_000
     n_kernel_synth: int = 5_000
+    data: str = "corpus"  # "corpus" (TSMixup + KernelSynth) or "synthetic"
+    n_synthetic: int = 10_000  # series per synthetic family
+    deep_supervision: bool = False  # loss after every pass 1..k_max (looped runs only)
     seed: int = 0
     device: str = "auto"
     log_every: int = 50
@@ -122,7 +133,12 @@ def train(cfg: TrainConfig) -> Path:
     model.train()
     injection = Injection(model.config.d_model).to(device) if cfg.injection else None
 
-    series = load_training_corpus(cfg.n_tsmixup, cfg.n_kernel_synth, seed=cfg.seed)
+    assert cfg.data in ("corpus", "synthetic"), cfg.data
+    assert not cfg.deep_supervision or cfg.looped, "deep supervision needs a looped window"
+    if cfg.data == "corpus":
+        series = load_training_corpus(cfg.n_tsmixup, cfg.n_kernel_synth, seed=cfg.seed)
+    else:
+        series = synthetic.make_training_series(cfg.n_synthetic, seed=cfg.seed)
     dataset = Chronos2Dataset(
         inputs=series,
         context_length=cfg.context_length,
@@ -151,30 +167,49 @@ def train(cfg: TrainConfig) -> Path:
     t_start = time.perf_counter()
     for step in range(1, cfg.steps + 1):
         batch = next(batches)
-        k = int(k_rng.integers(1, cfg.k_max + 1)) if cfg.looped else 1
-        plan = cfg.spec(k)
-        with looped(pipe, plan, injection=injection if plan is not None else None):
-            out = model(
-                context=batch["context"].to(device),
-                group_ids=batch["group_ids"].to(device),
-                future_covariates=batch["future_covariates"].to(device),
-                future_target=batch["future_target"].to(device),
-                num_output_patches=batch["num_output_patches"],
-            )
-        loss = out.loss
-        if not torch.isfinite(loss):
-            raise FloatingPointError(f"non-finite loss at step {step} (K={k})")
-        loss.backward()
+        inputs = dict(
+            context=batch["context"].to(device),
+            group_ids=batch["group_ids"].to(device),
+            future_covariates=batch["future_covariates"].to(device),
+            future_target=batch["future_target"].to(device),
+            num_output_patches=batch["num_output_patches"],
+        )
+        if cfg.deep_supervision:  # every pass 1..k_max, weights proportional to the pass number
+            k = cfg.k_max
+            weights = np.arange(1, k + 1) / np.arange(1, k + 1).sum()
+            pass_losses = []
+            for j, w in enumerate(weights, 1):
+                plan = cfg.spec(j)
+                with looped(pipe, plan, injection=injection if plan is not None else None):
+                    out_j = model(**inputs)
+                if not torch.isfinite(out_j.loss):
+                    raise FloatingPointError(f"non-finite loss at step {step} (pass {j})")
+                (float(w) * out_j.loss).backward()  # accumulate gradients pass by pass to save memory
+                pass_losses.append(float(out_j.loss.detach()))
+            loss_value = float(np.dot(weights, pass_losses))
+        else:
+            k = int(k_rng.integers(1, cfg.k_max + 1)) if cfg.looped else 1
+            plan = cfg.spec(k)
+            with looped(pipe, plan, injection=injection if plan is not None else None):
+                out = model(**inputs)
+            if not torch.isfinite(out.loss):
+                raise FloatingPointError(f"non-finite loss at step {step} (K={k})")
+            out.loss.backward()
+            loss_value = float(out.loss.detach())
+            pass_losses = []
         grad_norm = torch.nn.utils.clip_grad_norm_(params, cfg.grad_clip)
         opt.step()
         sched.step()
         opt.zero_grad(set_to_none=True)
-        log.append({"step": step, "k": k, "loss": float(loss), "grad_norm": float(grad_norm),
-                    "lr": sched.get_last_lr()[0]})
+        log.append({"step": step, "k": k, "loss": loss_value, "grad_norm": float(grad_norm),
+                    "lr": sched.get_last_lr()[0], **{f"loss_pass{j}": v for j, v in enumerate(pass_losses, 1)}})
         if step % cfg.log_every == 0 or step == cfg.steps:
             sync(device)
             recent = pd.DataFrame(log[-cfg.log_every:])
-            by_k = " ".join(f"K{int(kk)}={v:.4f}" for kk, v in recent.groupby("k")["loss"].mean().items())
+            if cfg.deep_supervision:
+                by_k = " ".join(f"pass{j}={recent[f'loss_pass{j}'].mean():.4f}" for j in range(1, cfg.k_max + 1))
+            else:
+                by_k = " ".join(f"K{int(kk)}={v:.4f}" for kk, v in recent.groupby("k")["loss"].mean().items())
             elapsed = time.perf_counter() - t_start
             print(f"[{cfg.run}] step {step}/{cfg.steps}  loss {recent['loss'].mean():.4f}  ({by_k})  "
                   f"{elapsed / step:.2f} s/step  {elapsed / 60:.1f} min", flush=True)

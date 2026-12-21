@@ -299,6 +299,65 @@ def fig_finetune(model: str, out_dir, k_train_max: int = 4):
     plt.close(fig)
 
 
+SYNTH_RUNS = [  # (source prefix in results/synthetic/summary.csv, label, colour)
+    ("chronos-2-small", "pretrained, no fine-tuning", NEUTRAL),
+    ("chronos-2-small/syn_plain", "plain fine-tune", SERIES[0]),
+    ("chronos-2-small/syn_loop", "looped, random number of passes", SERIES[1]),
+    ("chronos-2-small/syn_deep", "looped, loss after every pass", SERIES[2]),
+]
+SYNTH_PANELS = [("sines_k4", "4 sine waves"), ("sines_k8", "8 sine waves (not seen in training)"),
+                ("nonlinear_c8", "nonlinear, strength 8 (not seen in training)"),
+                ("ar_p32", "autoregression, order 32 (not seen in training)")]
+
+
+def fig_synthetic(k_train_max: int = 4):
+    """Gap to the ideal forecast versus the number of passes, Chronos-2-small fine-tuned on synthetic series."""
+    f = RESULTS_DIR / "synthetic" / "summary.csv"
+    if not f.exists():
+        return
+    s = pd.read_csv(f)
+    ks = list(range(1, 7))
+    plan = {1: "baseline", **{k: f"naive[2-3]x{k}" for k in ks[1:]}}
+
+    def gaps(source, task):
+        d = s[(s.source == source) & (s.task == task)].set_index("plan")
+        return np.array([pct(d.loc[plan[k], "vs_ideal"]) for k in ks])
+
+    fig, axes = plt.subplots(2, 2, figsize=(10.5, 7.2), sharex=True)
+    for ax, (task, title) in zip(axes.flat, SYNTH_PANELS):
+        curves = {}
+        for prefix, label, color in SYNTH_RUNS:
+            sources = [prefix] if prefix == "chronos-2-small" else [f"{prefix}_s{seed}" for seed in (0, 1)]
+            curves[label] = (np.array([gaps(src, task) for src in sources]), color)
+        # y range: from zero to just above the looped models and the untrained model at K=1; the other
+        # curves leave the panel at the top (described in the caption)
+        top = max(max(c[0].max() for lab, c in curves.items() if lab.startswith("looped")),
+                  curves["pretrained, no fine-tuning"][0][:, 0].max()) * 1.18
+        ax.axvspan(k_train_max + 0.5, max(ks) + 0.5, color="#f4f4f4", zorder=0)
+        for label, (per_seed, color) in curves.items():
+            if len(per_seed) > 1:
+                ax.fill_between(ks, per_seed.min(0), per_seed.max(0), color=color, alpha=0.15, linewidth=0)
+            ax.plot(ks, per_seed.mean(0), color=color, marker="o", markersize=4, label=label)
+        ax.set_ylim(0, top)
+        ax.set_xlim(min(ks) - 0.3, max(ks) + 0.5)
+        ax.set_xticks(ks)
+        ax.set_title(title, loc="left", fontsize=10)
+    for ax in axes[:, 0]:
+        ax.set_ylabel("gap to ideal forecast (%)")
+    for ax in axes[1]:
+        ax.set_xlabel("passes through layers 2-3 at test time (K)")
+    axes[0, 0].text(k_train_max + 0.6, 0.98, "K not used\nin training", transform=axes[0, 0].get_xaxis_transform(),
+                    va="top", fontsize=8, color=TEXT2)
+    handles, names = axes[0, 0].get_legend_handles_labels()
+    fig.subplots_adjust(top=0.9, hspace=0.25)
+    fig.legend(handles, names, loc="upper center", ncols=4, bbox_to_anchor=(0.5, 0.985), fontsize=9)
+    out_dir = RESULTS_DIR / "synthetic" / "figures"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_dir / "passes.png")
+    plt.close(fig)
+    print(f"figures -> {out_dir}")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--models", nargs="+", default=["chronos-2", "chronos-2-small"])
@@ -309,6 +368,7 @@ def main():
         for fn in [fig_layer_edits, fig_sweep, fig_k_scaling, fig_residuals, fig_holdout, fig_finetune]:
             fn(model, out_dir)
         print(f"figures -> {out_dir}")
+    fig_synthetic()
 
 
 if __name__ == "__main__":
