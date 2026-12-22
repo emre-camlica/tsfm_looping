@@ -1,0 +1,29 @@
+{
+  "run": "sines_deep_s0",
+  "arch": "deep",
+  "tasks": [
+    "sines_k1",
+    "sines_k2",
+    "sines_k3",
+    "sines_k4"
+  ],
+  "d_model": 128,
+  "n_heads": 4,
+  "d_ff": 512,
+  "block_layers": 2,
+  "k_max": 4,
+  "train_mode": "random",
+  "injection": false,
+  "init_factor": 1.0,
+  "steps": 15000,
+  "batch_size": 64,
+  "lr": 0.001,
+  "warmup": 500,
+  "weight_decay": 0.01,
+  "grad_clip": 1.0,
+  "chunk": 4096,
+  "seed": 0,
+  "device": "xpu",
+  "log_every": 500,
+  "parameters": 2881184
+}
